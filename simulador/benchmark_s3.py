@@ -22,8 +22,8 @@ class PlantParams:
     alpha: float = 3e-4         # Tasa de degradación [1/s]
     t0_degrad: float = 200.0    # Instante de inicio de degradación [s]
     t_amb: float = 20.0         # Temperatura ambiente [°C]
-    t_setpoint: float = 35.0    # Referencia de temperatura [°C]
-    kp: float = 0.08            # Ganancia proporcional del controlador [1/°C]
+    kp: float = 0.08            # Ganancia proporcional PI [1/°C]
+    ki: float = 0.004           # Ganancia integral PI [1/(°C*s)]
 
 
 @dataclass
@@ -39,6 +39,18 @@ def u_true_profile(t: float, params: PlantParams) -> float:
     """Coeficiente global de transferencia térmica U(t) con degradación lineal."""
     elapsed = max(0.0, t - params.t0_degrad)
     return params.u0 * (1.0 + params.alpha * elapsed)
+
+
+def setpoint_profile(t: float) -> float:
+    """Perfil de referencia dinámico (escalones + rampa) para excitación persistente."""
+    if t < 150.0:
+        return 35.0
+    if t < 300.0:
+        return 45.0
+    if t < 450.0:
+        # Rampa descendente de 45 °C a 38 °C
+        return 45.0 - (7.0 * (t - 300.0) / 150.0)
+    return 42.0
 
 
 def quantize_adc(signal: np.ndarray, bits: int, v_min: float, v_max: float) -> np.ndarray:
@@ -65,22 +77,27 @@ def simulate_closed_loop(
     sensor_cfg: SensorConfig,
     seed: int = 42,
 ) -> dict[str, np.ndarray]:
-    """Simula la planta térmica en lazo cerrado con perturbaciones de sensor."""
+    """Simula la planta térmica en lazo cerrado con controlador PI y perturbaciones ADC/SNR."""
     rng = np.random.default_rng(seed)
     ts = sensor_cfg.ts
     n_steps = int(np.floor(duration / ts)) + 1
 
     t_arr = np.zeros(n_steps)
     t_in_true = np.zeros(n_steps)
+    t_in_meas = np.zeros(n_steps)
+    t_amb_meas = np.zeros(n_steps)
+    t_sp = np.zeros(n_steps)
     u_ctrl = np.zeros(n_steps)
     u_true = np.zeros(n_steps)
 
     t_in_true[0] = params.t_amb
     u_true[0] = u_true_profile(0.0, params)
 
-    t_in_meas_tmp = np.zeros(n_steps)
-    t_in_meas_tmp[0] = params.t_amb
+    # Desviación estándar aproximada del ruido según rango típico de operación (~20 °C)
+    noise_std_tin = np.sqrt((20.0 ** 2 / 8.0) / (10.0 ** (sensor_cfg.snr_db / 10.0)))
+    noise_std_tamb = np.sqrt(1e-4 / (10.0 ** (sensor_cfg.snr_db / 10.0)))
 
+    integral_err = 0.0
     sub_dt = min(0.05, ts / 5.0)
     n_sub = max(1, int(np.round(ts / sub_dt)))
     dt_step = ts / n_sub
@@ -88,12 +105,33 @@ def simulate_closed_loop(
     for k in range(n_steps):
         tk = k * ts
         t_arr[k] = tk
+        t_sp[k] = setpoint_profile(tk)
         u_true[k] = u_true_profile(tk, params)
 
-        prev_meas = t_in_true[k] if k == 0 else t_in_meas_tmp[k - 1]
-        error = params.t_setpoint - prev_meas
-        u_ctrl[k] = float(np.clip(params.kp * error, 0.0, 1.0))
+        # Medición en tiempo real con ruido gaussiano + cuantización ADC
+        tin_noisy = t_in_true[k] + rng.normal(0.0, noise_std_tin)
+        t_in_meas[k] = float(
+            quantize_adc(np.array([tin_noisy]), sensor_cfg.adc_bits, sensor_cfg.t_min, sensor_cfg.t_max)[0]
+        )
 
+        tamb_noisy = params.t_amb + rng.normal(0.0, noise_std_tamb)
+        t_amb_meas[k] = float(
+            quantize_adc(np.array([tamb_noisy]), sensor_cfg.adc_bits, sensor_cfg.t_min, sensor_cfg.t_max)[0]
+        )
+
+        # Controlador PI discreto con anti-windup (clamping)
+        err = t_sp[k] - t_in_meas[k]
+        candidate_int = integral_err + err * ts
+        u_unsat = params.kp * err + params.ki * candidate_int
+        u_sat = float(np.clip(u_unsat, 0.0, 1.0))
+
+        # Solo integra si no está saturado o si el error ayuda a salir de saturación
+        if (0.0 < u_unsat < 1.0) or (u_unsat >= 1.0 and err < 0.0) or (u_unsat <= 0.0 and err > 0.0):
+            integral_err = candidate_int
+
+        u_ctrl[k] = u_sat
+
+        # Integración de la planta continua hasta k + 1
         if k < n_steps - 1:
             t_sim = t_in_true[k]
             for s in range(n_sub):
@@ -106,19 +144,9 @@ def simulate_closed_loop(
                 t_sim += dtdt * dt_step
             t_in_true[k + 1] = t_sim
 
-    noisy_tin = add_awgn_by_snr(t_in_true, sensor_cfg.snr_db, rng)
-    t_in_meas = quantize_adc(noisy_tin, sensor_cfg.adc_bits, sensor_cfg.t_min, sensor_cfg.t_max)
-
-    t_amb_raw = np.full(n_steps, params.t_amb)
-    t_amb_meas = quantize_adc(
-        add_awgn_by_snr(t_amb_raw, sensor_cfg.snr_db, rng),
-        sensor_cfg.adc_bits,
-        sensor_cfg.t_min,
-        sensor_cfg.t_max,
-    )
-
     return {
         "t": t_arr,
+        "t_sp": t_sp,
         "t_in_true": t_in_true,
         "t_in_meas": t_in_meas,
         "t_amb_meas": t_amb_meas,
@@ -178,11 +206,11 @@ def train_mlp_model(
             activation="relu",
             solver="adam",
             alpha=1e-2,
-            learning_rate_init=1e-3,
-            max_iter=300,
+            learning_rate_init=2e-3,
+            max_iter=800,
             early_stopping=True,
             validation_fraction=0.15,
-            n_iter_no_change=15,
+            n_iter_no_change=25,
             random_state=42,
         )),
     ])
@@ -298,6 +326,7 @@ def run_benchmark(output_dir: Path) -> list[dict[str, float | str | int]]:
 
                 m_ekf = compute_metrics(sim["u_true"], ekf_pred)
                 m_mlp = compute_metrics(sim["u_true"], mlp_pred)
+                ctrl_rmse = float(np.sqrt(np.mean((sim["t_sp"] - sim["t_in_true"]) ** 2)))
 
                 rmse_ekf_by_snr[snr] = m_ekf["rmse"]
                 rmse_mlp_by_snr[snr] = m_mlp["rmse"]
@@ -306,6 +335,7 @@ def run_benchmark(output_dir: Path) -> list[dict[str, float | str | int]]:
                     "ts_s": ts,
                     "snr_db": snr,
                     "adc_bits": bits,
+                    "ctrl_rmse_c": round(ctrl_rmse, 4),
                     "ekf_rmse": round(m_ekf["rmse"], 4),
                     "ekf_mape_pct": round(m_ekf["mape"], 2),
                     "ekf_latency_ms": round(ekf_ms, 4),
@@ -337,9 +367,9 @@ def run_benchmark(output_dir: Path) -> list[dict[str, float | str | int]]:
 
     axes[0].plot(ref_sim["t"], ref_sim["t_in_true"], label="T_in real", linewidth=1.6)
     axes[0].plot(ref_sim["t"], ref_sim["t_in_meas"], label="T_in medida (ruido + 10-bit ADC)", alpha=0.75, linewidth=1.0)
-    axes[0].axhline(params.t_setpoint, linestyle="--", color="gray", label="Setpoint")
+    axes[0].plot(ref_sim["t"], ref_sim["t_sp"], linestyle="--", color="gray", label="Setpoint dinámico (PI)")
     axes[0].set_ylabel("Temperatura [°C]")
-    axes[0].set_title("Proyecto S3: Dinámica Térmica y Estimación de U(t) (Ts = 0.5 s, SNR = 30 dB)")
+    axes[0].set_title("Dinámica Térmica con Control PI y Estimación de U(t) (Ts = 0.5 s, SNR = 30 dB)")
     axes[0].legend(loc="best", fontsize=8)
     axes[0].grid(True, alpha=0.3)
 
